@@ -1051,6 +1051,36 @@ function startWebhookServer(port) {
   return server;
 }
 
+// ---------- self-ping: keeps a free host (e.g. Render) from falling asleep ----------
+// Render's free tier sleeps after ~15 minutes without INBOUND traffic. This pings our own PUBLIC url
+// (so the request goes out and back in through Render's router and counts as traffic).
+// Set SELF_URL (e.g. https://your-app.onrender.com). On Render, RENDER_EXTERNAL_URL is used automatically.
+// Note: a self-ping can only keep the service awake. It cannot wake it once it is already asleep,
+// because nothing is running to send it. For that, add an outside pinger (e.g. UptimeRobot) on /health.
+const SELF_URL = (process.env.SELF_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+const SELF_PING_MS = Math.max(1, Number(process.env.SELF_PING_MIN || 10)) * 60 * 1000; // must stay under 15 minutes
+const SELF_PING_ON = (process.env.SELF_PING ?? '1') !== '0'; // SELF_PING=0 turns it off
+let selfPingTimer = null;
+
+function startSelfPing() {
+  if (!SELF_PING_ON) { payLog('self-ping is OFF (SELF_PING=0)'); return; }
+  if (!SELF_URL) { payLog('self-ping skipped: set SELF_URL (or run on Render so RENDER_EXTERNAL_URL exists)'); return; }
+  if (selfPingTimer) return;
+  const url = `${SELF_URL}/health`;
+  const ping = async () => {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      payLog(`self-ping ${res.status}`);
+    } catch (e) {
+      payLog(`self-ping failed: ${e.message}`);
+    }
+  };
+  selfPingTimer = setInterval(ping, SELF_PING_MS);
+  selfPingTimer.unref?.(); // never keeps the process alive on its own
+  payLog(`self-ping every ${Math.round(SELF_PING_MS / 60000)} min -> ${url}`);
+}
+const stopSelfPing = () => { if (selfPingTimer) clearInterval(selfPingTimer); selfPingTimer = null; };
+
 // After a restart: pick up where we left off
 async function recoverOrders() {
   const since = new Date(Date.now() - LATE_PAYMENT_HOURS * 3600 * 1000);
@@ -1491,7 +1521,10 @@ setNotifier(
 
 // Paystack can call us when a payment succeeds (needs a public URL, e.g. on Render). Polling works without it.
 const webhookPort = process.env.PORT || process.env.WEBHOOK_PORT;
-if (webhookPort) startWebhookServer(Number(webhookPort));
+if (webhookPort) {
+  startWebhookServer(Number(webhookPort));
+  startSelfPing(); // keeps the host awake by pinging our own /health
+}
 
 async function start() {
   const { state, saveCreds } = await useMongoAuthState(collection);
@@ -1579,6 +1612,7 @@ process.on('unhandledRejection', (e) => console.log('[unhandledRejection]', e?.m
 
 async function shutdown() {
   console.log('\nShutting down (WhatsApp session kept in MongoDB)');
+  stopSelfPing();
   await stopH2Sub();
   sock?.end(undefined);
   await mongo.close();
