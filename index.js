@@ -32,20 +32,20 @@ const CHROME_PATH =
   (process.platform === 'win32'
     ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
     : '/usr/bin/chromium');
-const HEADLESS = process.env.HEADLESS !== '0'; // HEADLESS=0 shows the window (handy for debugging)
+const HEADLESS = process.env.HEADLESS !== '0';
 const EXTRA_CHROME_ARGS = (process.env.CHROME_ARGS || '').split(/\s+/).filter(Boolean);
-const KEEPALIVE_MS = 6 * 60 * 1000; // reload the data page every 6 minutes while idle (keeps the login alive)
-const BUY_WAIT_MS = Number(process.env.BUY_WAIT_MS || 120000); // how long to wait for the purchase reply
-const PLANS_STALE_MS = 3 * 60 * 60 * 1000; // plans older than this are refreshed quietly in the background
-const PLANS_REFRESH_MS = 3 * 60 * 60 * 1000; // ...and everything is refreshed on this schedule
-const PAGE_READY_MS = 9 * 60 * 1000; // a prepared data page is trusted for this long
-const OPTION_WAIT_MS = Number(process.env.OPTION_WAIT_MS || 20000); // wait for a dropdown to fill
+const KEEPALIVE_MS = 6 * 60 * 1000;
+const BUY_WAIT_MS = Number(process.env.BUY_WAIT_MS || 120000);
+const PLANS_STALE_MS = 3 * 60 * 60 * 1000;
+const PLANS_REFRESH_MS = 3 * 60 * 60 * 1000;
+const PAGE_READY_MS = 9 * 60 * 1000;
+const OPTION_WAIT_MS = Number(process.env.OPTION_WAIT_MS || 20000);
 const NETWORK_KEYS = ['mtn', 'glo', 'etisalat', 'airtel'];
-const BLOCK_RESOURCES = process.env.BLOCK_RESOURCES !== '0'; // BLOCK_RESOURCES=0 loads everything
+const BLOCK_RESOURCES = process.env.BLOCK_RESOURCES !== '0';
 const BLOCKED_HOSTS = [
   'googletagmanager.com', 'google-analytics.com', 'clarity.ms',
   'wisernotify.com', 'doubleclick.net',
-  'cdn.ckeditor.com', 'cdn.datatables.net', 'printjs', // heavy scripts the order page does not need
+  'cdn.ckeditor.com', 'cdn.datatables.net', 'printjs',
   ...(process.env.BLOCK_HOSTS_EXTRA || '').split(',').map((h) => h.trim()).filter(Boolean),
 ];
 
@@ -54,17 +54,16 @@ const log = (msg) => console.log(`[${new Date().toLocaleTimeString('en-GB')}] [h
 
 let browser = null;
 let page = null;
-let queue = Promise.resolve(); // runs one browser job at a time
+let queue = Promise.resolve();
 let pendingJobs = 0;
 let keepaliveTimer = null;
 let refreshTimer = null;
-let pageReadyAt = 0; // when the data page was last made ready (0 = not ready)
-let warming = false; // true while the start-up plan refresh is running
-let plansPersist = null; // async (snapshot) => saves the plan cache somewhere durable
-const plansCache = new Map(); // network -> { at, plans }
-const refreshing = new Map(); // network -> promise of the refresh in progress
+let pageReadyAt = 0;
+let warming = false;
+let plansPersist = null;
+const plansCache = new Map();
+const refreshing = new Map();
 
-// Run jobs strictly one after another (a page can only do one thing at a time)
 function enqueue(fn) {
   pendingJobs++;
   const run = queue.then(() => fn());
@@ -118,14 +117,12 @@ async function launchBrowser() {
 
   page = (await browser.pages())[0] || (await browser.newPage());
   page.setDefaultTimeout(30000);
-  page.setDefaultNavigationTimeout(90000); // the site can be slow from your network
+  page.setDefaultNavigationTimeout(90000);
 
-  // Present as normal Chrome instead of "HeadlessChrome"
   const ua = (await browser.userAgent()).replace('HeadlessChrome', 'Chrome');
   await page.setUserAgent(ua);
   log(`User agent: ${ua}`);
 
-  // Skip images, fonts, media and trackers: less memory and faster pages
   if (BLOCK_RESOURCES) {
     await page.setRequestInterception(true);
     page.on('request', (req) => {
@@ -138,7 +135,6 @@ async function launchBrowser() {
     log('Resource blocking is OFF');
   }
 
-  // Log every page change and every redirect
   page.on('framenavigated', (frame) => {
     if (frame === page.mainFrame()) log(`-> page: ${frame.url()}`);
   });
@@ -151,8 +147,6 @@ async function launchBrowser() {
   log('Chrome started');
 }
 
-// Close any visible Bootbox pop-up that has a close button and return its text (null if none).
-// waitMs > 0 means "wait up to this long for one to appear".
 async function closePopups(waitMs = 0) {
   const end = Date.now() + waitMs;
   for (;;) {
@@ -208,7 +202,6 @@ async function login() {
   log(`Logged in (landed on ${page.url()})`);
 }
 
-// Make sure we are logged in and sitting on the data page
 async function ensureSession() {
   log('Checking the session...');
   await page.goto(DATA_URL, { waitUntil: 'domcontentloaded' });
@@ -221,8 +214,6 @@ async function ensureSession() {
   log('Session OK');
 }
 
-// choice: exact option value, or text matched against option text/value, or a number (1 = first option).
-// Waits for the site's JavaScript to fill the dropdown, then fires "change".
 async function pickOption(selectId, choice) {
   let handle;
   try {
@@ -256,10 +247,9 @@ async function pickOption(selectId, choice) {
   log(`  ${selectId} -> ${label}`);
 }
 
-// ---------- reading the plan list ----------
 async function readPlans(network, group) {
   log(`Reading the ${group.toUpperCase()} plans for ${network}...`);
-  pageReadyAt = 0; // this job leaves the page in a used state
+  pageReadyAt = 0;
   await page.goto(DATA_URL, { waitUntil: 'domcontentloaded' });
   if (page.url().includes('/login')) throw new Error('Session expired (redirected to the login page)');
   await page.waitForSelector('#network_operator');
@@ -267,7 +257,6 @@ async function readPlans(network, group) {
 
   await pickOption('network_operator', network);
 
-  // The group list is filled by the site after the network is chosen. Wait for it, then see if SME is in it.
   try {
     await page.waitForFunction(
       () => document.querySelectorAll('#service_group option[value]:not([value=""])').length > 0,
@@ -277,7 +266,7 @@ async function readPlans(network, group) {
     log(`  ${network} lists no service groups at all, so there are no ${group.toUpperCase()} plans`);
     return [];
   }
-  await sleep(800); // let the list finish filling
+  await sleep(800);
   const hasGroup = await page.evaluate(
     (g) => [...document.querySelectorAll('#service_group option')].some((o) => o.value && (o.textContent + ' ' + o.value).toLowerCase().includes(g)),
     group
@@ -296,7 +285,7 @@ async function readPlans(network, group) {
     log(`  ${group.toUpperCase()} exists for ${network} but lists no plans`);
     return [];
   }
-  await sleep(1200); // let the list finish filling
+  await sleep(1200);
 
   const plans = await page.evaluate(() =>
     [...document.querySelectorAll('#data_plan option')]
@@ -312,8 +301,7 @@ async function readPlans(network, group) {
   return plans;
 }
 
-// ---------- plan cache: always answer from memory, refresh quietly in the background ----------
-const planTtl = (entry) => (entry.plans.length ? PLANS_STALE_MS : 30 * 60 * 1000); // "no plans" is re-checked sooner
+const planTtl = (entry) => (entry.plans.length ? PLANS_STALE_MS : 30 * 60 * 1000);
 const peekPlans = (network) => plansCache.get(network) || null;
 const isWarming = () => warming;
 const setPlansPersistence = (fn) => { plansPersist = fn; };
@@ -330,7 +318,6 @@ function loadPlansCache(snapshot) {
   }
 }
 
-// Fetch one network's SME plans from the site and remember them (memory + persistence)
 function refreshNetwork(network) {
   if (refreshing.has(network)) return refreshing.get(network);
   const job = enqueue(async () => {
@@ -359,7 +346,6 @@ function refreshNetwork(network) {
   return job;
 }
 
-// Instant when the plans are remembered. Old plans are still served while a refresh runs behind the scenes.
 async function getPlans(network) {
   const hit = plansCache.get(network);
   if (hit) {
@@ -370,10 +356,9 @@ async function getPlans(network) {
     return { status: 'ready', plans: hit.plans };
   }
   if (warming) return { status: 'warming' };
-  return { status: 'ready', plans: await refreshNetwork(network) }; // nothing remembered and nothing running: fetch now
+  return { status: 'ready', plans: await refreshNetwork(network) };
 }
 
-// One network at a time, so an order that arrives mid-way only waits for the current network
 async function refreshAllPlans({ force = false } = {}) {
   let refreshed = 0;
   for (const net of NETWORK_KEYS) {
@@ -384,7 +369,6 @@ async function refreshAllPlans({ force = false } = {}) {
   return refreshed;
 }
 
-// Open the data page, sign in if needed, dismiss the welcome pop-up, and leave it ready for the next order
 async function preparePage() {
   pageReadyAt = 0;
   await ensureSession();
@@ -396,8 +380,6 @@ const scheduleReady = () => {
   enqueue(() => preparePage()).catch((e) => log(`Could not get the page ready: ${e.message}`));
 };
 
-// ---------- reading the site's answer ----------
-// The purchase answer is HTML (a card with the message) or JSON. Turn it into plain text.
 function parseSiteReply(raw) {
   let text = String(raw || '').trim();
   try {
@@ -437,10 +419,10 @@ async function fillForm({ phone, network, group, plan }) {
     await page.goto(DATA_URL, { waitUntil: 'domcontentloaded' });
     if (page.url().includes('/login')) throw new Error('Session expired (redirected to the login page)');
     await page.waitForSelector('#network_operator');
-    const welcome = await closePopups(4000); // the welcome pop-up appears shortly after load
+    const welcome = await closePopups(4000);
     if (welcome) log(`Closed pop-up: "${welcome.slice(0, 70)}..."`);
   }
-  pageReadyAt = 0; // from here on the page is "used"
+  pageReadyAt = 0;
 
   log(`Typing the phone number ${phone}...`);
   await page.waitForSelector('#recipient_account_phone_iud', { visible: true });
@@ -458,13 +440,11 @@ async function fillForm({ phone, network, group, plan }) {
   const price = await page.$eval('#effectivePrice', (el) => el.value);
   log(`  effective price: N${price}`);
 
-  // Skip the "number does not match network" warning
   await page.$eval('#validate_number', (el) => { if (!el.checked) el.click(); });
   log('Form filled');
   return price;
 }
 
-// Clicks Buy exactly once. NEVER call this twice for the same order.
 async function submitAndRead() {
   await page.evaluate(() => {
     document
@@ -473,8 +453,6 @@ async function submitAndRead() {
   });
   await closePopups();
 
-  // Primary source of the answer: the purchase request's own reply (works the same headless or visible).
-  // Backup: text of a pop-up on screen.
   let netRaw = null;
   const path = (u) => { try { return new URL(u).pathname; } catch { return u; } };
   const onRequest = (r) => { if (r.method() === 'POST') log(`  -> POST ${path(r.url())} sent`); };
@@ -485,7 +463,7 @@ async function submitAndRead() {
     log(`  <- POST ${path(res.url())} answered ${res.status()}`);
     if (!res.url().includes('short_queries.php')) return;
     const sent = req.postData() || '';
-    if (sent && !sent.includes('product_code')) return; // some other request, not the purchase
+    if (sent && !sent.includes('product_code')) return;
     try {
       const body = await res.text();
       if (body.trim()) netRaw = body;
@@ -572,7 +550,6 @@ async function runPurchase(job, dryRun) {
     }
   }
 
-  // Only the form-filling is retried. The Buy click happens at most once.
   let priceText = null;
   for (const attempt of [1, 2]) {
     try {
@@ -583,7 +560,6 @@ async function runPurchase(job, dryRun) {
       if (attempt === 2) {
         await page?.screenshot({ path: `error_${job.phone}.png` }).catch(() => {});
         if (e.message.includes('#data_plan')) {
-          // the remembered plan is not on the site any more: forget this network's list and re-read it
           plansCache.delete(job.network);
           refreshNetwork(job.network).catch(() => {});
           return { status: 'ERROR', message: 'That plan is no longer listed on the site. Send *buy* to see the updated list.' };
@@ -599,7 +575,6 @@ async function runPurchase(job, dryRun) {
     }
   }
 
-  // Price guard: never buy if the site now charges more than the order was priced against
   if (job.maxPrice != null) {
     const sitePrice = Number(String(priceText).replace(/[^\d.]/g, ''));
     if (Number.isFinite(sitePrice) && sitePrice > job.maxPrice) {
@@ -616,11 +591,10 @@ async function runPurchase(job, dryRun) {
   }
   const result = await submitAndRead();
   log(`--- RESULT: ${result.status} - ${String(result.message).replace(/\s+/g, ' ').slice(0, 120)} ---`);
-  scheduleReady(); // reload the data page in the background so the next order starts instantly
+  scheduleReady();
   return result;
 }
 
-// Read the h2sub wallet balance shown on the data page (null if it can't be read)
 async function readBalanceJob() {
   if (!alive()) { await launchBrowser(); await ensureSession(); }
   const reuse = pageReadyAt > 0 && Date.now() - pageReadyAt < PAGE_READY_MS && page.url().startsWith(DATA_URL);
@@ -635,7 +609,6 @@ async function readBalanceJob() {
 }
 const getWalletBalance = () => enqueue(readBalanceJob);
 
-// Public helpers used by the WhatsApp part below
 const buyJob = (job, dryRun = false) => enqueue(() => runPurchase(job, dryRun));
 
 async function startH2Sub() {
@@ -649,10 +622,9 @@ async function startH2Sub() {
     }
   });
 
-  // Fill the plan cache for every network (skipped for networks that were remembered recently)
   warming = true;
   refreshAllPlans()
-    .then((n) => { if (n > 0) scheduleReady(); }) // the page was used for reading plans, so make it ready again
+    .then((n) => { if (n > 0) scheduleReady(); })
     .catch((e) => log(`Plan warm-up problem: ${e.message}`))
     .finally(() => { warming = false; log('Plan cache is ready'); });
 
@@ -663,7 +635,7 @@ async function startH2Sub() {
   }, PLANS_REFRESH_MS);
 
   keepaliveTimer = setInterval(() => {
-    if (pendingJobs > 0) return; // busy with real work, so the session is obviously in use
+    if (pendingJobs > 0) return;
     enqueue(async () => {
       try {
         if (!alive()) await launchBrowser();
@@ -688,10 +660,10 @@ async function stopH2Sub() {
 // =====================================================================
 const MONGODB_URI = process.env.MONGODB_URI;
 const SESSION_ID = process.env.SESSION_ID || 'main';
-const DRY_RUN = process.env.DRY_RUN === '1'; // 1 = fill the form but never click Buy
-const DEFAULT_PHONE = process.env.DEFAULT_PHONE || '07067479043'; // owner-only shortcut: an owner replies 0 at the phone step
+const DRY_RUN = process.env.DRY_RUN === '1';
+const DEFAULT_PHONE = process.env.DEFAULT_PHONE || '07067479043';
 const BRAND_NAME = (process.env.BRAND_NAME || 'VeltraWave').trim();
-const SUPPORT_CONTACT = (process.env.SUPPORT_CONTACT || '').trim(); // e.g. 2348012345678 or a wa.me link
+const SUPPORT_CONTACT = (process.env.SUPPORT_CONTACT || '').trim();
 const supportLine = () => `Need help? Contact ${BRAND_NAME} support${SUPPORT_CONTACT ? ': ' + SUPPORT_CONTACT : '.'}`;
 const supportLink = () =>
   SUPPORT_CONTACT.startsWith('http') ? SUPPORT_CONTACT : SUPPORT_CONTACT ? `https://wa.me/${SUPPORT_CONTACT.replace(/\D/g, '')}` : null;
@@ -703,43 +675,33 @@ if (!MONGODB_URI) throw new Error('Set MONGODB_URI in your .env file');
 if (!H2_EMAIL || !H2_PASSWORD) throw new Error('Set H2SUB_EMAIL and H2SUB_PASSWORD in your .env file');
 
 // =====================================================================
-//  PAYMENTS (Paystack: card, bank transfer, bank/OPay) AND ORDERS
+//  PAYMENTS (Paystack) AND ORDERS
 // =====================================================================
 // ===== PAY:START =====
 const PAYSTACK_SECRET = (process.env.PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRETE || process.env.PAYSTACK_SECRET || '').trim();
 const PAYSTACK_BASE = process.env.PAYSTACK_BASE_URL || 'https://api.paystack.co';
-// OPay is not its own channel on Paystack: it is one of the options inside "bank" (turn Bank on in the dashboard)
 const PAY_CHANNELS = ['card', 'bank', 'bank_transfer'];
 const PAYMENT_WINDOW_MS = Number(process.env.PAYMENT_WINDOW_MIN || 30) * 60 * 1000;
-// ----- PRICING: three switches, each true or false -----
-// MAIN_MARGIN_ON true  -> your normal margin (percentage of the site price, rounded, never below MARGIN_MIN)
-// FEE_COVER_ON true    -> a smaller margin that only covers Paystack's fee (used when MAIN_MARGIN_ON is false)
-// both false           -> customers pay the exact h2sub price
 const flag = (name, fallback) => {
   const v = String(process.env[name] ?? fallback).trim().toLowerCase();
   return ['true', '1', 'yes', 'on'].includes(v);
 };
 const MAIN_MARGIN_ON = flag('MAIN_MARGIN_ON', 'true');
 const FEE_COVER_ON = flag('FEE_COVER_ON', 'false');
-const MARGIN_PERCENT = Number(process.env.MARGIN_PERCENT || 8);   // main margin, % of the h2sub price
-const MARGIN_MIN = Number(process.env.MARGIN_MIN || 50);          // main margin never below this (naira)
-const MARGIN_STEP = Number(process.env.MARGIN_STEP || 25);        // main margin rounded to this step
-const FEE_PERCENT = Number(process.env.FEE_PERCENT || 1.5);       // Paystack's cut: 217 in -> 213.74 received = 1.5%
-const FEE_FLAT = Number(process.env.FEE_FLAT || 0);               // flat part (Paystack waives it below N2,500; set e.g. 100 above that)
-// Keep the first digit of the price and its length: 217 may reach 299 at most, 970 may reach 999 at most.
+const MARGIN_PERCENT = Number(process.env.MARGIN_PERCENT || 8);
+const MARGIN_MIN = Number(process.env.MARGIN_MIN || 50);
+const MARGIN_STEP = Number(process.env.MARGIN_STEP || 25);
+const FEE_PERCENT = Number(process.env.FEE_PERCENT || 1.5);
+const FEE_FLAT = Number(process.env.FEE_FLAT || 0);
 const KEEP_LEADING_DIGIT = flag('KEEP_LEADING_DIGIT', 'true');
-// ----- WHO MAY USE THE BOT -----
-// PUBLIC_MODE=1 -> anyone can order (email is asked once, payment goes through Paystack)
-// PUBLIC_MODE=0 -> only the IDs in OWNER_IDS are answered (default)
 const PUBLIC_MODE = flag('PUBLIC_MODE', '0');
-const MAX_OPEN_ORDERS = Number(process.env.MAX_OPEN_ORDERS || 3); // unpaid orders one customer may have at a time
-const PUBLIC_MSG_LIMIT = Number(process.env.PUBLIC_MSG_LIMIT || 15); // messages per minute from one customer
-const DEFAULT_EMAIL = (process.env.PAYSTACK_DEFAULT_EMAIL || '').trim(); // skip asking for an email (testing)
-const POLL_FAST_MS = Number(process.env.PAY_POLL_FAST_MS || 10000); // how often to check for payment at first...
-const POLL_FAST_COUNT = Number(process.env.PAY_POLL_FAST_COUNT || 18); // ...for this many checks
-const POLL_SLOW_MS = Number(process.env.PAY_POLL_SLOW_MS || 30000); // ...then this often
-const LATE_PAYMENT_HOURS = 24; // a payment that shows up after expiry is still honoured for this long
-// In live mode, refuse new orders when the h2sub wallet cannot cover them (customers would pay for nothing)
+const MAX_OPEN_ORDERS = Number(process.env.MAX_OPEN_ORDERS || 3);
+const PUBLIC_MSG_LIMIT = Number(process.env.PUBLIC_MSG_LIMIT || 15);
+const DEFAULT_EMAIL = (process.env.PAYSTACK_DEFAULT_EMAIL || '').trim();
+const POLL_FAST_MS = Number(process.env.PAY_POLL_FAST_MS || 10000);
+const POLL_FAST_COUNT = Number(process.env.PAY_POLL_FAST_COUNT || 18);
+const POLL_SLOW_MS = Number(process.env.PAY_POLL_SLOW_MS || 30000);
+const LATE_PAYMENT_HOURS = 24;
 const CHECK_BALANCE = (process.env.CHECK_BALANCE ?? (PAYSTACK_SECRET.startsWith('sk_live_') ? '1' : '0')) === '1';
 
 let ordersColl = null;
@@ -759,7 +721,6 @@ const alertOwner = async (text, exceptChatId) => {
 };
 const channelLabel = (ch) => ({ card: 'card', bank: 'bank', bank_transfer: 'bank transfer' }[ch] || ch || 'Paystack');
 
-// ---------- Paystack API ----------
 async function paystackRequest(method, path, body) {
   const res = await fetch(PAYSTACK_BASE + path, {
     method,
@@ -775,7 +736,7 @@ async function paystackRequest(method, path, body) {
 async function paystackInitialize({ email, amountKobo, reference, metadata }) {
   const d = await paystackRequest('POST', '/transaction/initialize', {
     email,
-    amount: String(amountKobo), // Paystack wants the smallest unit (kobo)
+    amount: String(amountKobo),
     currency: 'NGN',
     reference,
     channels: PAY_CHANNELS,
@@ -789,7 +750,6 @@ async function paystackVerify(reference) {
   return { status: d.status, amountKobo: Number(d.amount), currency: d.currency, channel: d.channel, reference: d.reference || reference };
 }
 
-// Paystack signs every webhook: HMAC-SHA512 of the raw body with your secret key
 function validSignature(rawBody, header) {
   if (!header || !PAYSTACK_SECRET) return false;
   const expected = createHmac('sha512', PAYSTACK_SECRET).update(rawBody).digest();
@@ -798,7 +758,6 @@ function validSignature(rawBody, header) {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-// ---------- pricing ----------
 function priceFor(plan) {
   const cost = Number(plan.price);
   if (!Number.isFinite(cost) || cost <= 0) throw new Error('this plan has no price on the site');
@@ -816,13 +775,12 @@ function priceFor(plan) {
   if (KEEP_LEADING_DIGIT && (MAIN_MARGIN_ON || FEE_COVER_ON)) {
     const magnitude = 10 ** (String(Math.floor(cost)).length - 1);
     const leading = Math.floor(cost / magnitude);
-    const ceiling = (leading + 1) * magnitude - 1; // 217 -> 299, 970 -> 999, 1650 -> 1999
+    const ceiling = (leading + 1) * magnitude - 1;
     sell = Math.min(sell, Math.max(ceiling, Math.ceil(cost)));
   }
   return { costNaira: cost, sellNaira: sell, marginNaira: sell - cost };
 }
 
-// The site's plan names end with ITS price ("500MB 7DAYS - ₦217"). Customers must only ever see YOURS.
 function stripPrice(label) {
   return String(label)
     .replace(/\s*[-–—:]?\s*\(?\s*(?:₦|NGN\s?|N(?=\s?\d))\s?\d[\d,]*(?:\.\d+)?\s*\)?/gi, '')
@@ -836,7 +794,6 @@ function customerLabel(plan) {
   return `${stripPrice(plan.label) || plan.value} - ${naira(sellNaira)}`;
 }
 
-// ---------- customers ----------
 async function getCustomerEmail(chatId) {
   if (DEFAULT_EMAIL) return DEFAULT_EMAIL;
   const c = await customersColl.findOne({ _id: chatId });
@@ -845,16 +802,13 @@ async function getCustomerEmail(chatId) {
 const saveCustomerEmail = (chatId, email) =>
   customersColl.replaceOne({ _id: chatId }, { _id: chatId, email, updatedAt: new Date() }, { upsert: true });
 
-// ---------- orders ----------
-// Statuses: awaiting_payment -> paid -> delivering -> delivered
-//           (side exits: expired, delivery_failed, needs_review)
 const newOrderId = () => 'VTU' + Date.now().toString(36).toUpperCase() + randomBytes(2).toString('hex').toUpperCase();
 const claim = (id, fromStatuses, set) =>
   ordersColl.findOneAndUpdate(
     { _id: id, status: { $in: fromStatuses } },
     { $set: set },
     { returnDocument: 'after' }
-  ); // atomic: only ONE caller can move an order out of a status
+  );
 
 async function issueLink(order) {
   const reference = `${order._id}-${order.references.length + 1}`;
@@ -888,8 +842,8 @@ async function createCheckout(chatId, { net, plan, phone, email }) {
     network: net.key, networkName: net.name,
     planValue: plan.value, planLabel: customerLabel(plan),
     phone,
-    costNaira, // what h2sub charges us: delivery is refused if the site's price goes above this
-    amountKobo: Math.round(sellNaira * 100), // what the customer pays
+    costNaira,
+    amountKobo: Math.round(sellNaira * 100),
     status: 'awaiting_payment',
     references: [],
     dryRun: DRY_RUN,
@@ -909,7 +863,6 @@ async function createCheckout(chatId, { net, plan, phone, email }) {
   return { order, url };
 }
 
-// ---------- confirming a payment (shared by polling, webhook and the "paid" command) ----------
 async function flagForReview(order, why) {
   const flagged = await claim(order._id, ['awaiting_payment', 'expired'], { status: 'needs_review', note: why, flaggedAt: new Date() });
   if (!flagged) return;
@@ -927,7 +880,7 @@ async function handleVerified(order, v) {
   const paid = await claim(order._id, ['awaiting_payment', 'expired'], {
     status: 'paid', paidAt: new Date(), paidReference: v.reference, paidChannel: v.channel || null, paidKobo: v.amountKobo,
   });
-  if (!paid) return false; // another path (webhook / polling / command) already handled it
+  if (!paid) return false;
   payLog(`order ${paid._id} PAID via ${channelLabel(v.channel)}`);
   await notifyUser(paid.chatId, `✅ Payment of ${naira(paid.amountKobo / 100)} received (${channelLabel(v.channel)}).\nDelivering your data now, please give it a few seconds... ⏳`);
   await deliver(paid);
@@ -955,14 +908,12 @@ async function deliver(order) {
     await notifyUser(mine.chatId,
       `✅ Done! *${mine.planLabel}* ${s === 'DRY_RUN' ? '(test mode: form filled, nothing was bought) ' : 'was sent '}to *${mine.phone}*.\nOrder: ${mine._id}\n\nSend *buy* for another order.`);
   } else if (s === 'FAILED' || s === 'ERROR' || s === 'PRICE_CHANGED') {
-    // the purchase was refused or never started, so nothing was delivered but the customer HAS paid
     await ordersColl.updateOne({ _id: mine._id }, { $set: { status: 'delivery_failed', failedAt: new Date(), deliveryNote: short(result) } });
     payLog(`order ${mine._id} DELIVERY FAILED: ${short(result)}`);
     await notifyUser(mine.chatId,
       `⚠️ Your payment was received but I could not deliver the data right now.\nOrder: ${mine._id}\nYou will be refunded, or the data will be sent once the service is back.`);
     await alertOwner(`PAID but NOT delivered: order ${mine._id} (${mine.planLabel} -> ${mine.phone}, ${naira(mine.amountKobo / 100)}). Reason: ${short(result)}`, mine.chatId);
   } else {
-    // UNKNOWN / NO_RESPONSE: the buy button was clicked, so the data MAY have been sent. Never retry automatically.
     await ordersColl.updateOne({ _id: mine._id }, { $set: { status: 'needs_review', flaggedAt: new Date(), deliveryNote: short(result) } });
     payLog(`order ${mine._id} NEEDS REVIEW: ${short(result)}`);
     await notifyUser(mine.chatId,
@@ -979,7 +930,6 @@ async function expireOrder(order) {
     `⌛ Order ${order._id} expired because no payment arrived in ${Math.round(PAYMENT_WINDOW_MS / 60000)} minutes.\nSend *buy* to start again. If you already paid, send *paid* and I will check.`);
 }
 
-// Looks for the payment of one order on Paystack; true when it was found and handled
 async function checkOrderPayment(order, errorSeen = new Set()) {
   for (const ref of order.references) {
     try {
@@ -1000,7 +950,7 @@ async function watchPayment(orderId) {
   try {
     for (let i = 0; ; i++) {
       const order = await ordersColl.findOne({ _id: orderId });
-      if (!order || order.status !== 'awaiting_payment') return; // paid, expired or closed elsewhere
+      if (!order || order.status !== 'awaiting_payment') return;
       if (Date.now() > new Date(order.expiresAt).getTime()) { await expireOrder(order); return; }
       if (await checkOrderPayment(order, errorSeen)) return;
       await sleep(i < POLL_FAST_COUNT ? POLL_FAST_MS : POLL_SLOW_MS);
@@ -1012,10 +962,9 @@ async function watchPayment(orderId) {
   }
 }
 
-// Webhook path: never trust the body, ask Paystack directly
 async function confirmByReference(reference) {
   const order = await ordersColl.findOne({ references: reference });
-  if (!order) return false; // not one of ours
+  if (!order) return false;
   const v = await paystackVerify(reference);
   if (v.status !== 'success') return false;
   return handleVerified(order, v);
@@ -1038,7 +987,7 @@ function startWebhookServer(port) {
         res.writeHead(401);
         return res.end();
       }
-      res.writeHead(200); // answer first, Paystack retries anything that is not a 200
+      res.writeHead(200);
       res.end('ok');
       try {
         const evt = JSON.parse(raw.toString('utf8'));
@@ -1058,7 +1007,6 @@ function startWebhookServer(port) {
   return server;
 }
 
-// After a restart: pick up where we left off
 async function recoverOrders() {
   const since = new Date(Date.now() - LATE_PAYMENT_HOURS * 3600 * 1000);
   const rows = await ordersColl
@@ -1069,9 +1017,8 @@ async function recoverOrders() {
     if (o.status === 'awaiting_payment') {
       watchPayment(o._id);
     } else if (o.status === 'paid') {
-      deliver(o).catch((e) => payLog(`recovery delivery failed: ${e.message}`)); // paid, purchase not started yet: safe
+      deliver(o).catch((e) => payLog(`recovery delivery failed: ${e.message}`));
     } else if (o.status === 'delivering') {
-      // we do not know whether the buy button was clicked before the restart, so do NOT retry
       const f = await claim(o._id, ['delivering'], { status: 'needs_review', flaggedAt: new Date(), note: 'restarted while delivering' });
       if (f) {
         await notifyUser(o.chatId, `⚠️ I restarted while sending order ${o._id}. Please do not pay again, it is being checked.`);
@@ -1083,7 +1030,6 @@ async function recoverOrders() {
   }
 }
 
-// ---------- chat commands: paid / link / orders ----------
 async function latestOrder(chatId, statuses) {
   const rows = await ordersColl.find({ chatId, status: { $in: statuses } }).sort({ createdAt: -1 }).limit(1).toArray();
   return rows[0] || null;
@@ -1093,9 +1039,9 @@ async function checkPaymentCommand(chatId, send) {
   const o = await latestOrder(chatId, ['awaiting_payment', 'expired']);
   if (!o) return send('You have no order waiting for payment. Send *buy* to start one.');
   await send('Checking your payment... ⏳');
-  if (await checkOrderPayment(o)) return; // handleVerified already told the customer
+  if (await checkOrderPayment(o)) return;
   const fresh = await ordersColl.findOne({ _id: o._id });
-  if (fresh && !['awaiting_payment', 'expired'].includes(fresh.status)) return; // changed while we looked
+  if (fresh && !['awaiting_payment', 'expired'].includes(fresh.status)) return;
   return send(`No payment received yet for order ${o._id}.\nIf you just paid, wait a minute and send *paid* again. Send *link* for a fresh payment link.`);
 }
 
@@ -1128,7 +1074,7 @@ if (!PAYSTACK_SECRET) throw new Error('Set PAYSTACK_SECRET_KEY (or PAYSTACK_SECR
 console.log(`Paystack mode: ${PAYSTACK_SECRET.startsWith('sk_live_') ? 'LIVE (real money)' : 'TEST (no real money)'}`);
 
 // =====================================================================
-//  WHATSAPP MENU (numbered choices: network -> plan -> phone -> email -> confirm -> pay)
+//  WHATSAPP MENU
 // =====================================================================
 // ===== MENU:START =====
 const NETWORKS = [
@@ -1137,8 +1083,8 @@ const NETWORKS = [
   { key: 'etisalat', name: '9mobile' },
   { key: 'airtel', name: 'Airtel' },
 ];
-const sessions = new Map(); // chat id -> { step, net, plans, plan, phone, email, expires }
-const SESSION_MS = 5 * 60 * 1000; // a half-finished order is forgotten after 5 minutes
+const sessions = new Map();
+const SESSION_MS = 5 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const networkMenu = () =>
@@ -1177,7 +1123,6 @@ function confirmText(st) {
   );
 }
 
-// `send(text)` sends a WhatsApp reply to the person who wrote
 async function handleCommand(chatId, text, send, isOwner = false) {
   const cmd = text.split(/\s+/)[0].toLowerCase();
   let st = sessions.get(chatId);
@@ -1189,7 +1134,6 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     return send('Cancelled. Send *buy* to start again.');
   }
   if (cmd === 'buy' || cmd === 'menu') {
-    // Email comes first, and only once: after that it is remembered for every later order
     const known = await getCustomerEmail(chatId);
     if (!known) {
       keep({ step: 'email_first' });
@@ -1201,9 +1145,8 @@ async function handleCommand(chatId, text, send, isOwner = false) {
   if (cmd === 'paid') return checkPaymentCommand(chatId, send);
   if (cmd === 'link' || cmd === 'pay') return freshLinkCommand(chatId, send);
   if (cmd === 'orders') return ordersCommand(chatId, send);
-  if (!st) return; // not in an order: ignore everything else
+  if (!st) return;
 
-  // ---- step 0: email (asked first, only when we do not have it yet) ----
   if (st.step === 'email_first') {
     const email = text.trim().toLowerCase();
     if (!EMAIL_RE.test(email)) return send('That does not look like an email address. Please send it again (for example name@gmail.com), or *cancel*.');
@@ -1212,7 +1155,6 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     return send(`Thanks, saved ✅\n\n${networkMenu()}`);
   }
 
-  // ---- step 1: network (the last number is "contact support") ----
   if (st.step === 'network') {
     if (pickNumber(text, NETWORKS.length + 1) === NETWORKS.length + 1) {
       sessions.delete(chatId);
@@ -1222,7 +1164,6 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     const net = pickNetwork(text);
     if (!net) return send(`Please reply with a number from 1 to ${NETWORKS.length}, or *cancel*.`);
 
-    // Normally the plans are already remembered and this is instant
     if (!peekPlans(net.key) && !isWarming()) await send(`Loading ${net.name} SME plans... ⏳`);
     let got;
     try {
@@ -1240,7 +1181,6 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     return send(planMenu(net, plans));
   }
 
-  // ---- step 2: plan ----
   if (st.step === 'plan') {
     const n = pickNumber(text, st.plans.length);
     if (!n) return send(`Please reply with a number from 1 to ${st.plans.length}, or *cancel*.`);
@@ -1253,7 +1193,6 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     );
   }
 
-  // ---- step 3: phone number ----
   if (st.step === 'phone') {
     const phone = isOwner && text.trim() === '0' ? DEFAULT_PHONE : normalizePhone(text);
     if (!phone) {
@@ -1269,7 +1208,6 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     return send(confirmText(next));
   }
 
-  // ---- step 3b: email (only the first time) ----
   if (st.step === 'email') {
     const email = text.trim().toLowerCase();
     if (!EMAIL_RE.test(email)) return send('That does not look like an email address. Please send it again, or *cancel*.');
@@ -1279,7 +1217,6 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     return send(confirmText(next));
   }
 
-  // ---- step 4: confirm -> payment link (the data is sent only after the payment is confirmed) ----
   if (st.step === 'confirm') {
     const t = text.trim();
     if (t === '2') {
@@ -1288,7 +1225,7 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     }
     if (t !== '1') return send('Reply *1* to confirm or *2* to cancel.');
 
-    sessions.delete(chatId); // consume it first so a second "1" cannot create two orders
+    sessions.delete(chatId);
     try {
       if (!isOwner) {
         const open = await ordersColl.countDocuments({ chatId, status: 'awaiting_payment', expiresAt: { $gt: new Date() } });
@@ -1315,10 +1252,10 @@ async function handleCommand(chatId, text, send, isOwner = false) {
 // ===== MENU:END =====
 
 // =====================================================================
-//  GENTLE SENDING (keeps the account behaving like a person using WhatsApp)
+//  GENTLE SENDING
 // =====================================================================
 // ===== SEND:START =====
-const MIN_SEND_GAP_MS = Number(process.env.MIN_SEND_GAP_MS || 1500); // minimum time between two messages we send
+const MIN_SEND_GAP_MS = Number(process.env.MIN_SEND_GAP_MS || 1500);
 const SEND_TIMEOUT_MS = Number(process.env.SEND_TIMEOUT_MS || 45000);
 const PRESENCE_TIMEOUT_MS = 4000;
 let sendChain = Promise.resolve();
@@ -1333,8 +1270,6 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-// One message at a time: spacing, "typing..." indicator, and a pause that grows with the text length.
-// Every step has a time limit, so a stuck call cannot block the replies that come after it.
 function humanSend(sockRef, jid, text) {
   const run = sendChain.then(async () => {
     await sleep(Math.max(0, lastSendAt + MIN_SEND_GAP_MS - Date.now()));
@@ -1355,7 +1290,6 @@ function humanSend(sockRef, jid, text) {
   return run;
 }
 
-// Ignore a chat that sends more than `limit` messages in a minute (a loop or a spammer)
 const inbound = new Map();
 function tooFast(chatId, limit = 20, windowMs = 60_000) {
   const now = Date.now();
@@ -1365,7 +1299,6 @@ function tooFast(chatId, limit = 20, windowMs = 60_000) {
   return recent.length > limit;
 }
 
-// After downtime WhatsApp can hand over old messages. Do not answer a backlog in one burst.
 function isStale(msg, maxAgeSec = 120) {
   const raw = msg.messageTimestamp;
   const ts = raw && typeof raw === 'object' && raw.toNumber ? raw.toNumber() : Number(raw);
@@ -1374,7 +1307,7 @@ function isStale(msg, maxAgeSec = 120) {
 // ===== SEND:END =====
 
 // =====================================================================
-//  INCOMING MESSAGES (every message is logged, and so is every reason for skipping one)
+//  INCOMING MESSAGES
 // =====================================================================
 // ===== INBOUND:START =====
 function messageText(message) {
@@ -1387,7 +1320,6 @@ function messageText(message) {
 }
 
 async function processUpsert(sockRef, { messages, type }) {
-  // 1) show everything WhatsApp hands us, before any filtering
   for (const msg of messages) {
     const key = msg.key || {};
     const ids = [key.remoteJid, key.remoteJidAlt].filter(Boolean);
@@ -1403,7 +1335,6 @@ async function processUpsert(sockRef, { messages, type }) {
     return;
   }
 
-  // 2) decide what to do with each one
   for (const msg of messages) {
     if (!msg.message) {
       console.log('[bot] skipped: the message has no readable content (WhatsApp could not decrypt it for this device)');
@@ -1415,7 +1346,6 @@ async function processUpsert(sockRef, { messages, type }) {
     if (jid.endsWith('@g.us')) { console.log('[bot] skipped: group chat'); continue; }
     if (isStale(msg)) { console.log('[bot] skipped: an old message from before a reconnect'); continue; }
 
-    // v7 can identify people by @lid; remoteJidAlt (when present) is the other form
     const ids = [jid, msg.key.remoteJidAlt].filter(Boolean);
     const isOwner = ids.some((id) => OWNER_IDS.has(id));
 
@@ -1425,14 +1355,13 @@ async function processUpsert(sockRef, { messages, type }) {
 
     const send = (t) => humanSend(sockRef, jid, t);
 
-    // Who may use the bot: everyone when PUBLIC_MODE=1, otherwise only the owners
     if (!PUBLIC_MODE && !isOwner) {
       console.log(`[bot] ignored: PUBLIC_MODE is off and this is not an owner. IDs seen: ${ids.join(', ')} | ${OWNER_IDS.size} owner ID(s) configured.`);
-      continue; // everyone else: stay silent
+      continue;
     }
     if (tooFast(jid, isOwner ? 20 : PUBLIC_MSG_LIMIT)) { console.log('[bot] too many messages in a minute, ignoring this one'); continue; }
 
-    Promise.resolve().then(() => sockRef.readMessages([msg.key])).catch(() => {}); // blue ticks, like a person who read it
+    Promise.resolve().then(() => sockRef.readMessages([msg.key])).catch(() => {});
 
     try {
       await handleCommand(jid, text, send, isOwner);
@@ -1462,7 +1391,7 @@ async function connectMongo(maxTries = 5) {
   }
 }
 
-const logger = pino({ level: process.env.BAILEYS_LOG || 'silent' }); // BAILEYS_LOG=warn shows decryption problems
+const logger = pino({ level: process.env.BAILEYS_LOG || 'silent' });
 const mongo = await connectMongo();
 const collection = mongo.db('whatsapp').collection(`auth_${SESSION_ID}`);
 console.log('Connected to MongoDB');
@@ -1471,7 +1400,6 @@ if (process.argv.includes('--reset-session')) {
   console.log('Saved WhatsApp session CLEARED. A new QR code (or pairing code) will appear: link the device again.');
 }
 
-// The plan list is kept in MongoDB too, so a restart can answer menus instantly
 const cacheCollection = mongo.db('whatsapp').collection('h2sub_cache');
 try {
   const saved = await cacheCollection.findOne({ _id: 'plans' });
@@ -1486,7 +1414,6 @@ setPlansPersistence((snapshot) =>
   cacheCollection.replaceOne({ _id: 'plans' }, { _id: 'plans', value: snapshot, savedAt: new Date() }, { upsert: true })
 );
 
-// Orders and customers live in MongoDB too, so a restart never loses a payment
 const ordersCollection = mongo.db('whatsapp').collection('orders');
 const customersCollection = mongo.db('whatsapp').collection('customers');
 try {
@@ -1502,17 +1429,47 @@ let sock;
 let recovered = false;
 let pairingRequested = false;
 
-// Messages the bot starts itself (payment confirmations, delivery results, alerts)
 setNotifier(
   (chatId, text) => humanSend(sock, chatId, text),
   async (text, exceptChatId) => {
-    const target = [...OWNER_IDS][0]; // one alert is enough, even if you are listed under two IDs
+    const target = [...OWNER_IDS][0];
     if (target && !(exceptChatId && OWNER_IDS.has(exceptChatId))) await humanSend(sock, target, `🔔 ${text}`);
   }
 );
 
+// =====================================================================
+//  SELF-PING (keeps a free Render instance awake)
+// =====================================================================
+// Render Free spins down a web service after 15 min without INBOUND HTTP traffic.
+// This hits our own public /health URL every SELF_PING_MS to reset that timer.
+// NOTE: Render may not count self-originated requests as "inbound" — for a hard
+// guarantee, ALSO add an external uptime monitor (UptimeRobot / cron-job.org)
+// pointing at https://<your-service>.onrender.com/health every 5-10 min.
+const SELF_PING_URL =
+  (process.env.SELF_PING_URL || '').trim() ||
+  (process.env.RENDER_EXTERNAL_URL ? process.env.RENDER_EXTERNAL_URL.replace(/\/+$/, '') + '/health' : '') ||
+  'https://virtualmoo.onrender.com/health';
+const SELF_PING_MS = Math.max(60_000, Number(process.env.SELF_PING_MS || 10 * 60 * 1000));
+let selfPingTimer = null;
+
+function startSelfPing() {
+  if (selfPingTimer) return;
+  if (!SELF_PING_URL) { payLog('self-ping disabled (no SELF_PING_URL / RENDER_EXTERNAL_URL)'); return; }
+  payLog(`self-ping every ${Math.round(SELF_PING_MS / 60000)} min -> ${SELF_PING_URL}`);
+  selfPingTimer = setInterval(async () => {
+    try {
+      const r = await fetch(SELF_PING_URL, { signal: AbortSignal.timeout(15000) });
+      payLog(`self-ping ${r.status}`);
+    } catch (e) {
+      payLog(`self-ping failed: ${e.message}`);
+    }
+  }, SELF_PING_MS);
+}
+// ===== SELF-PING:END =====
+
 // Paystack can call us when a payment succeeds (needs a public URL, e.g. on Render). Polling works without it.
 const webhookPort = process.env.PORT || process.env.WEBHOOK_PORT;
+startSelfPing();
 if (webhookPort) startWebhookServer(Number(webhookPort));
 
 async function start() {
@@ -1539,7 +1496,6 @@ async function start() {
 
     if (qr) {
       if (process.env.PAIRING_NUMBER && !pairingRequested) {
-        // link with an 8-character code typed on the phone instead of scanning a QR
         pairingRequested = true;
         try {
           const code = await sock.requestPairingCode(process.env.PAIRING_NUMBER.replace(/\D/g, ''));
@@ -1595,13 +1551,13 @@ console.log(
     : 'No OWNER_IDS set: owner alerts (failed deliveries, reviews) have nowhere to go. Add your ID to OWNER_IDS.'
 );
 await start();
-startH2Sub(); // log in to h2sub in the background so the first order is quick
+startH2Sub();
 
-// Keep the process alive if a stray promise rejects (e.g. Chrome closed mid-step)
 process.on('unhandledRejection', (e) => console.log('[unhandledRejection]', e?.message || e));
 
 async function shutdown() {
   console.log('\nShutting down (WhatsApp session kept in MongoDB)');
+  if (selfPingTimer) { clearInterval(selfPingTimer); selfPingTimer = null; }
   await stopH2Sub();
   sock?.end(undefined);
   await mongo.close();
