@@ -689,7 +689,8 @@ async function stopH2Sub() {
 const MONGODB_URI = process.env.MONGODB_URI;
 const SESSION_ID = process.env.SESSION_ID || 'main';
 const DRY_RUN = process.env.DRY_RUN === '1'; // 1 = fill the form but never click Buy
-const DEFAULT_PHONE = process.env.DEFAULT_PHONE || '07067479043'; // used when you reply 0 at the phone step
+const DEFAULT_PHONE = process.env.DEFAULT_PHONE || '07067479043'; // owner-only shortcut: an owner replies 0 at the phone step
+const BRAND_NAME = (process.env.BRAND_NAME || 'VeltraWave').trim();
 const SUPPORT_CONTACT = (process.env.SUPPORT_CONTACT || '').trim(); // e.g. 2348012345678 or a wa.me link
 const supportLine = () => `Need help? Contact ${BRAND_NAME} support${SUPPORT_CONTACT ? ': ' + SUPPORT_CONTACT : '.'}`;
 const supportLink = () =>
@@ -727,6 +728,12 @@ const FEE_PERCENT = Number(process.env.FEE_PERCENT || 1.5);       // Paystack's 
 const FEE_FLAT = Number(process.env.FEE_FLAT || 0);               // flat part (Paystack waives it below N2,500; set e.g. 100 above that)
 // Keep the first digit of the price and its length: 217 may reach 299 at most, 970 may reach 999 at most.
 const KEEP_LEADING_DIGIT = flag('KEEP_LEADING_DIGIT', 'true');
+// ----- WHO MAY USE THE BOT -----
+// PUBLIC_MODE=1 -> anyone can order (email is asked once, payment goes through Paystack)
+// PUBLIC_MODE=0 -> only the IDs in OWNER_IDS are answered (default)
+const PUBLIC_MODE = flag('PUBLIC_MODE', '0');
+const MAX_OPEN_ORDERS = Number(process.env.MAX_OPEN_ORDERS || 3); // unpaid orders one customer may have at a time
+const PUBLIC_MSG_LIMIT = Number(process.env.PUBLIC_MSG_LIMIT || 15); // messages per minute from one customer
 const DEFAULT_EMAIL = (process.env.PAYSTACK_DEFAULT_EMAIL || '').trim(); // skip asking for an email (testing)
 const POLL_FAST_MS = Number(process.env.PAY_POLL_FAST_MS || 10000); // how often to check for payment at first...
 const POLL_FAST_COUNT = Number(process.env.PAY_POLL_FAST_COUNT || 18); // ...for this many checks
@@ -1051,36 +1058,6 @@ function startWebhookServer(port) {
   return server;
 }
 
-// ---------- self-ping: keeps a free host (e.g. Render) from falling asleep ----------
-// Render's free tier sleeps after ~15 minutes without INBOUND traffic. This pings our own PUBLIC url
-// (so the request goes out and back in through Render's router and counts as traffic).
-// Set SELF_URL (e.g. https://your-app.onrender.com). On Render, RENDER_EXTERNAL_URL is used automatically.
-// Note: a self-ping can only keep the service awake. It cannot wake it once it is already asleep,
-// because nothing is running to send it. For that, add an outside pinger (e.g. UptimeRobot) on /health.
-const SELF_URL = (process.env.SELF_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
-const SELF_PING_MS = Math.max(1, Number(process.env.SELF_PING_MIN || 10)) * 60 * 1000; // must stay under 15 minutes
-const SELF_PING_ON = (process.env.SELF_PING ?? '1') !== '0'; // SELF_PING=0 turns it off
-let selfPingTimer = null;
-
-function startSelfPing() {
-  if (!SELF_PING_ON) { payLog('self-ping is OFF (SELF_PING=0)'); return; }
-  if (!SELF_URL) { payLog('self-ping skipped: set SELF_URL (or run on Render so RENDER_EXTERNAL_URL exists)'); return; }
-  if (selfPingTimer) return;
-  const url = `${SELF_URL}/health`;
-  const ping = async () => {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
-      payLog(`self-ping ${res.status}`);
-    } catch (e) {
-      payLog(`self-ping failed: ${e.message}`);
-    }
-  };
-  selfPingTimer = setInterval(ping, SELF_PING_MS);
-  selfPingTimer.unref?.(); // never keeps the process alive on its own
-  payLog(`self-ping every ${Math.round(SELF_PING_MS / 60000)} min -> ${url}`);
-}
-const stopSelfPing = () => { if (selfPingTimer) clearInterval(selfPingTimer); selfPingTimer = null; };
-
 // After a restart: pick up where we left off
 async function recoverOrders() {
   const since = new Date(Date.now() - LATE_PAYMENT_HOURS * 3600 * 1000);
@@ -1201,18 +1178,23 @@ function confirmText(st) {
 }
 
 // `send(text)` sends a WhatsApp reply to the person who wrote
-async function handleCommand(chatId, text, send) {
+async function handleCommand(chatId, text, send, isOwner = false) {
   const cmd = text.split(/\s+/)[0].toLowerCase();
   let st = sessions.get(chatId);
   if (st && st.expires < Date.now()) { sessions.delete(chatId); st = null; }
   const keep = (s) => { s.expires = Date.now() + SESSION_MS; sessions.set(chatId, s); };
 
-  if (cmd === 'ping') return send('pong');
   if (cmd === 'cancel') {
     sessions.delete(chatId);
     return send('Cancelled. Send *buy* to start again.');
   }
   if (cmd === 'buy' || cmd === 'menu') {
+    // Email comes first, and only once: after that it is remembered for every later order
+    const known = await getCustomerEmail(chatId);
+    if (!known) {
+      keep({ step: 'email_first' });
+      return send(`Welcome to ${BRAND_NAME}! 👋\n\nBefore we start, please send your email address (needed for your payment receipt). I will only ask this once.\n\nSend *cancel* to stop.`);
+    }
     keep({ step: 'network' });
     return send(networkMenu());
   }
@@ -1220,6 +1202,15 @@ async function handleCommand(chatId, text, send) {
   if (cmd === 'link' || cmd === 'pay') return freshLinkCommand(chatId, send);
   if (cmd === 'orders') return ordersCommand(chatId, send);
   if (!st) return; // not in an order: ignore everything else
+
+  // ---- step 0: email (asked first, only when we do not have it yet) ----
+  if (st.step === 'email_first') {
+    const email = text.trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return send('That does not look like an email address. Please send it again (for example name@gmail.com), or *cancel*.');
+    await saveCustomerEmail(chatId, email);
+    keep({ step: 'network' });
+    return send(`Thanks, saved ✅\n\n${networkMenu()}`);
+  }
 
   // ---- step 1: network (the last number is "contact support") ----
   if (st.step === 'network') {
@@ -1257,16 +1248,16 @@ async function handleCommand(chatId, text, send) {
     try { priceFor(plan); } catch (e) { return send(`I cannot sell that one right now (${e.message}). Pick another plan.`); }
     keep({ ...st, step: 'phone', plan });
     return send(
-      `You picked: *${customerLabel(plan)}*\n\nSend the 11-digit phone number that should receive it.\n` +
-      `(Reply *0* to use the test number ${DEFAULT_PHONE}.)`
+      `You picked: *${customerLabel(plan)}*\n\nSend the 11-digit phone number that should receive it.` +
+      (isOwner ? `\n(Reply *0* to use the test number ${DEFAULT_PHONE}.)` : '')
     );
   }
 
   // ---- step 3: phone number ----
   if (st.step === 'phone') {
-    const phone = text.trim() === '0' ? DEFAULT_PHONE : normalizePhone(text);
+    const phone = isOwner && text.trim() === '0' ? DEFAULT_PHONE : normalizePhone(text);
     if (!phone) {
-      return send('That does not look like a valid number. Send 11 digits starting with 0 (for example 08012345678), or *0* for the test number.');
+      return send('That does not look like a valid number. Send 11 digits starting with 0 (for example 08012345678).');
     }
     const email = await getCustomerEmail(chatId);
     if (!email) {
@@ -1299,6 +1290,12 @@ async function handleCommand(chatId, text, send) {
 
     sessions.delete(chatId); // consume it first so a second "1" cannot create two orders
     try {
+      if (!isOwner) {
+        const open = await ordersColl.countDocuments({ chatId, status: 'awaiting_payment', expiresAt: { $gt: new Date() } });
+        if (open >= MAX_OPEN_ORDERS) {
+          return send(`You already have ${open} unpaid order(s) waiting. Please pay one of them (send *link* for the payment link, or *paid* if you already paid) before starting a new one.`);
+        }
+      }
       if (CHECK_BALANCE) {
         const bal = await getWalletBalance().catch(() => null);
         if (bal !== null && bal < st.plan.price) {
@@ -1428,22 +1425,17 @@ async function processUpsert(sockRef, { messages, type }) {
 
     const send = (t) => humanSend(sockRef, jid, t);
 
-    // Setup mode: until OWNER_IDS is set, only "whoami" works and tells you what to put in .env
-    if (OWNER_IDS.size === 0) {
-      if (text.toLowerCase() === 'whoami') await send(`Your ID(s):\n${ids.join('\n')}\n\nPut one in .env as OWNER_IDS=...`);
-      else console.log('[bot] ignored: OWNER_IDS is empty (setup mode). Send "whoami", then put your ID in .env and restart.');
-      continue;
-    }
-    if (!isOwner) {
-      console.log(`[bot] ignored: not an owner. IDs seen: ${ids.join(', ')} | ${OWNER_IDS.size} owner ID(s) configured. Compare these with OWNER_IDS in .env.`);
+    // Who may use the bot: everyone when PUBLIC_MODE=1, otherwise only the owners
+    if (!PUBLIC_MODE && !isOwner) {
+      console.log(`[bot] ignored: PUBLIC_MODE is off and this is not an owner. IDs seen: ${ids.join(', ')} | ${OWNER_IDS.size} owner ID(s) configured.`);
       continue; // everyone else: stay silent
     }
-    if (tooFast(jid)) { console.log('[bot] too many messages in a minute, ignoring this one'); continue; }
+    if (tooFast(jid, isOwner ? 20 : PUBLIC_MSG_LIMIT)) { console.log('[bot] too many messages in a minute, ignoring this one'); continue; }
 
     Promise.resolve().then(() => sockRef.readMessages([msg.key])).catch(() => {}); // blue ticks, like a person who read it
 
     try {
-      await handleCommand(jid, text, send);
+      await handleCommand(jid, text, send, isOwner);
     } catch (e) {
       console.log('[command error]', e.message);
       await send('Something went wrong.').catch(() => {});
@@ -1521,10 +1513,7 @@ setNotifier(
 
 // Paystack can call us when a payment succeeds (needs a public URL, e.g. on Render). Polling works without it.
 const webhookPort = process.env.PORT || process.env.WEBHOOK_PORT;
-if (webhookPort) {
-  startWebhookServer(Number(webhookPort));
-  startSelfPing(); // keeps the host awake by pinging our own /health
-}
+if (webhookPort) startWebhookServer(Number(webhookPort));
 
 async function start() {
   const { state, saveCreds } = await useMongoAuthState(collection);
@@ -1599,10 +1588,11 @@ async function start() {
   });
 }
 
+console.log(`Public mode: ${PUBLIC_MODE ? 'ON (anyone can order)' : 'OFF (owners only)'}`);
 console.log(
   OWNER_IDS.size
     ? `Owner IDs configured: ${OWNER_IDS.size}`
-    : 'No OWNER_IDS set: SETUP MODE. Only "whoami" is answered. Put your ID in .env as OWNER_IDS=... and restart.'
+    : 'No OWNER_IDS set: owner alerts (failed deliveries, reviews) have nowhere to go. Add your ID to OWNER_IDS.'
 );
 await start();
 startH2Sub(); // log in to h2sub in the background so the first order is quick
@@ -1612,7 +1602,6 @@ process.on('unhandledRejection', (e) => console.log('[unhandledRejection]', e?.m
 
 async function shutdown() {
   console.log('\nShutting down (WhatsApp session kept in MongoDB)');
-  stopSelfPing();
   await stopH2Sub();
   sock?.end(undefined);
   await mongo.close();
