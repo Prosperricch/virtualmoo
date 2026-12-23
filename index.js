@@ -404,8 +404,8 @@ function parseSiteReply(raw) {
 function classify(plain) {
   const low = plain.toLowerCase();
   if (/insufficient/.test(low)) return 'FAILED';
-  if (/unsuccessful|failed|\bfail\b|error|invalid|declined/.test(low)) return 'FAILED';
-  if (/success/.test(low)) return 'SUCCESS';
+  if (/unsuccessful|not successful|failed|\bfail\b|error|invalid|declined/.test(low)) return 'FAILED';
+  if (/success|gifted|has been (sent|credited|delivered|processed)|have (sent|shared|gifted)|credited/.test(low)) return 'SUCCESS';
   return 'UNKNOWN';
 }
 
@@ -511,7 +511,7 @@ async function submitAndRead() {
       await page.screenshot({ path: 'no_response.png' }).catch(() => {});
       return {
         status: 'NO_RESPONSE',
-        message: 'No answer came back (screenshot: no_response.png). CHECK your h2sub history before retrying!',
+        message: 'No answer came back (screenshot: no_response.png). CHECK your VirtualMoo history before retrying!',
       };
     }
 
@@ -528,7 +528,7 @@ async function submitAndRead() {
     return { status, message: plain + (receipt ? `\nReceipt ID: ${receipt}` : '') };
   } catch (e) {
     return clicked
-      ? { status: 'NO_RESPONSE', message: `Lost contact after clicking Buy (${e.message}). CHECK your h2sub history before retrying!` }
+      ? { status: 'NO_RESPONSE', message: `Lost contact after clicking Buy (${e.message}). CHECK your VirtualMoo history before retrying!` }
       : { status: 'ERROR', message: e.message };
   } finally {
     page.off('request', onRequest);
@@ -662,11 +662,14 @@ const MONGODB_URI = process.env.MONGODB_URI;
 const SESSION_ID = process.env.SESSION_ID || 'main';
 const DRY_RUN = process.env.DRY_RUN === '1';
 const DEFAULT_PHONE = process.env.DEFAULT_PHONE || '07067479043';
-const BRAND_NAME = (process.env.BRAND_NAME || 'VeltraWave').trim();
+const BRAND_NAME = (process.env.BOT_NAME || 'VirtualMoo').trim();
+const PARENT_BRAND = (process.env.PARENT_BRAND || 'VeltraWave').trim();
 const SUPPORT_CONTACT = (process.env.SUPPORT_CONTACT || '').trim();
-const supportLine = () => `Need help? Contact ${BRAND_NAME} support${SUPPORT_CONTACT ? ': ' + SUPPORT_CONTACT : '.'}`;
+const supportLine = () => `Need help? Contact ${BRAND_NAME} support (powered by ${PARENT_BRAND})${SUPPORT_CONTACT ? ': ' + SUPPORT_CONTACT : '.'}`;
 const supportLink = () =>
   SUPPORT_CONTACT.startsWith('http') ? SUPPORT_CONTACT : SUPPORT_CONTACT ? `https://wa.me/${SUPPORT_CONTACT.replace(/\D/g, '')}` : null;
+const supportTail = () => `\n\n${supportLine()}`;
+const helpTail = () => `\n\n${supportLine()}\nSend *buy* to start a new order.`;
 const OWNER_IDS = new Set(
   (process.env.OWNER_IDS || '').split(',').map((s) => s.trim()).filter(Boolean)
 );
@@ -698,7 +701,7 @@ const PUBLIC_MODE = flag('PUBLIC_MODE', '0');
 // false = maintenance: prices can be viewed, but nothing can be bought
 const AVAILABLE = flag('AVAILABLE', 'true');
 const UNAVAILABLE_MSG =
-  `🛠️ ${BRAND_NAME} is currently not available for purchases (maintenance).\n` +
+  `🛠️ *${BRAND_NAME}*, powered by ${PARENT_BRAND}, is currently not available for purchases (maintenance).\n` +
   `You can still check prices, and we will send you a message when it is available again.`;
 const MAX_OPEN_ORDERS = Number(process.env.MAX_OPEN_ORDERS || 3);
 const PUBLIC_MSG_LIMIT = Number(process.env.PUBLIC_MSG_LIMIT || 15);
@@ -718,6 +721,7 @@ const setNotifier = (notify, alert) => { notifyFn = notify; alertFn = alert || (
 
 const payLog = (m) => console.log(`[${new Date().toLocaleTimeString('en-GB')}] [pay] ${m}`);
 const naira = (n) => '₦' + Number(n).toLocaleString('en-NG');
+const buyerLine = (o) => (o && o.buyerPhone ? `\nBuyer: ${o.buyerPhone}` : '');
 const notifyUser = async (chatId, text) => {
   try { await notifyFn(chatId, text); } catch (e) { payLog(`could not message ${chatId}: ${e.message}`); }
 };
@@ -838,12 +842,13 @@ async function issueLink(order) {
   return init.url;
 }
 
-async function createCheckout(chatId, { net, plan, phone, email }) {
+async function createCheckout(chatId, { net, plan, phone, email, buyerPhone }) {
   const { costNaira, sellNaira } = priceFor(plan);
   const now = new Date();
   const order = {
     _id: newOrderId(),
     chatId, email,
+    buyerPhone: buyerPhone || null,
     network: net.key, networkName: net.name,
     planValue: plan.value, planLabel: customerLabel(plan),
     phone,
@@ -872,8 +877,8 @@ async function flagForReview(order, why) {
   const flagged = await claim(order._id, ['awaiting_payment', 'expired'], { status: 'needs_review', note: why, flaggedAt: new Date() });
   if (!flagged) return;
   payLog(`order ${order._id} needs review: ${why}`);
-  await notifyUser(order.chatId, `⚠️ I received a payment for order ${order._id} but something does not add up (${why}). It has been flagged and will be sorted out.`);
-  await alertOwner(`Order ${order._id} needs review: ${why}`, order.chatId);
+  await notifyUser(order.chatId, `⚠️ I received a payment for order ${order._id} but something does not add up (${why}). It has been flagged and will be sorted out.${supportTail()}`);
+  await alertOwner(`Order ${order._id} needs review: ${why}${buyerLine(order)}`, order.chatId);
 }
 
 async function handleVerified(order, v) {
@@ -892,7 +897,7 @@ async function handleVerified(order, v) {
   return true;
 }
 
-const short = (r) => String(r.message || r.status).replace(/\s+/g, ' ').slice(0, 160);
+const short = (r) => String(r.message || r.status).replace(/\s+/g, ' ').slice(0, 300);
 
 async function deliver(order) {
   const mine = await claim(order._id, ['paid'], { status: 'delivering', deliveringAt: new Date() });
@@ -916,14 +921,14 @@ async function deliver(order) {
     await ordersColl.updateOne({ _id: mine._id }, { $set: { status: 'delivery_failed', failedAt: new Date(), deliveryNote: short(result) } });
     payLog(`order ${mine._id} DELIVERY FAILED: ${short(result)}`);
     await notifyUser(mine.chatId,
-      `⚠️ Your payment was received but I could not deliver the data right now.\nOrder: ${mine._id}\nYou will be refunded, or the data will be sent once the service is back.`);
-    await alertOwner(`PAID but NOT delivered: order ${mine._id} (${mine.planLabel} -> ${mine.phone}, ${naira(mine.amountKobo / 100)}). Reason: ${short(result)}`, mine.chatId);
+      `⚠️ Your payment was received but I could not deliver the data right now.\nOrder: ${mine._id}\nYou will be refunded, or the data will be sent once the service is back.${supportTail()}`);
+    await alertOwner(`PAID but NOT delivered: order ${mine._id} (${mine.planLabel} -> ${mine.phone}, ${naira(mine.amountKobo / 100)}). Reason: ${short(result)}${buyerLine(mine)}`, mine.chatId);
   } else {
     await ordersColl.updateOne({ _id: mine._id }, { $set: { status: 'needs_review', flaggedAt: new Date(), deliveryNote: short(result) } });
     payLog(`order ${mine._id} NEEDS REVIEW: ${short(result)}`);
     await notifyUser(mine.chatId,
-      `⚠️ I am not sure the data went through for order ${mine._id}. It is being checked. Please do not pay again.`);
-    await alertOwner(`CHECK h2sub history: order ${mine._id} (${mine.planLabel} -> ${mine.phone}). Result was ${s}: ${short(result)}`, mine.chatId);
+      `⚠️ I am not sure the data went through for order ${mine._id}. It is being checked. Please do not pay again.${supportTail()}`);
+    await alertOwner(`CHECK VirtualMoo history: order ${mine._id} (${mine.planLabel} -> ${mine.phone}). Result was ${s}: ${short(result)}${buyerLine(mine)}`, mine.chatId);
   }
 }
 
@@ -1026,8 +1031,8 @@ async function recoverOrders() {
     } else if (o.status === 'delivering') {
       const f = await claim(o._id, ['delivering'], { status: 'needs_review', flaggedAt: new Date(), note: 'restarted while delivering' });
       if (f) {
-        await notifyUser(o.chatId, `⚠️ I restarted while sending order ${o._id}. Please do not pay again, it is being checked.`);
-        await alertOwner(`CHECK h2sub history: restarted while delivering order ${o._id} (${o.planLabel} -> ${o.phone}).`, o.chatId);
+        await notifyUser(o.chatId, `⚠️ I restarted while sending order ${o._id}. Please do not pay again, it is being checked.${supportTail()}`);
+        await alertOwner(`CHECK VirtualMoo history: restarted while delivering order ${o._id} (${o.planLabel} -> ${o.phone}).${buyerLine(o)}`, o.chatId);
       }
     } else if (o.status === 'expired') {
       await checkOrderPayment(o);
@@ -1131,17 +1136,40 @@ function confirmText(st) {
   );
 }
 
-async function handleCommand(chatId, text, send, isOwner = false) {
-  const cmd = text.split(/\s+/)[0].toLowerCase();
+const GREETING_WORDS = new Set(['hi', 'hello', 'hey', 'hy', 'hola', 'sup', 'yo', 'start', 'data', 'bundle', 'bundles', 'plans', 'price', 'prices', 'order', 'howfar', 'gm', 'hlo', 'helo']);
+const isGreeting = (c) => GREETING_WORDS.has(c) || /^(h+i+|he+y+|he+l+o+|yo+|su+p+)$/.test(c);
+const KNOWN_COMMANDS = new Set(['buy', 'menu', 'cancel', 'paid', 'link', 'pay', 'orders', 'help']);
+const UNKNOWN_LIMIT = 3;
+const UNKNOWN_RESET_MS = 60 * 60 * 1000;
+const unknownMsgs = new Map();
+
+// Outside a menu session, unrecognised messages are ignored. After UNKNOWN_LIMIT of them the person gets
+// ONE hint, then silence until they send a real command or stay quiet for an hour.
+function noteUnknown(chatId, send) {
+  const now = Date.now();
+  let e = unknownMsgs.get(chatId);
+  if (!e || now - e.last > UNKNOWN_RESET_MS) e = { count: 0, last: now };
+  e.count++;
+  e.last = now;
+  unknownMsgs.set(chatId, e);
+  if (e.count === UNKNOWN_LIMIT) {
+    return send(`👋 Welcome to *${BRAND_NAME}*, powered by ${PARENT_BRAND}.\nTo buy data, just send *buy*.`);
+  }
+}
+
+async function handleCommand(chatId, text, send, isOwner = false, contactPhone = null) {
+  const cmd = text.split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9]/g, '');
   let st = sessions.get(chatId);
   if (st && st.expires < Date.now()) { sessions.delete(chatId); st = null; }
   const keep = (s) => { s.expires = Date.now() + SESSION_MS; sessions.set(chatId, s); };
+  if (KNOWN_COMMANDS.has(cmd) || (!st && isGreeting(cmd))) unknownMsgs.delete(chatId);
 
   if (cmd === 'cancel') {
     sessions.delete(chatId);
     return send('Cancelled. Send *buy* to start again.');
   }
-  if (cmd === 'buy' || cmd === 'menu') {
+  if (cmd === 'help' && !st) return send(`To buy data, send *buy*.${supportTail()}`);
+  if (cmd === 'buy' || cmd === 'menu' || (!st && isGreeting(cmd))) {
     if (!AVAILABLE) {
       // No email needed just to look at prices
       keep({ step: 'network' });
@@ -1150,7 +1178,7 @@ async function handleCommand(chatId, text, send, isOwner = false) {
     const known = await getCustomerEmail(chatId);
     if (!known) {
       keep({ step: 'email_first' });
-      return send(`Welcome to ${BRAND_NAME}! 👋\n\nBefore we start, please send your email address (needed for your payment receipt). I will only ask this once.\n\nSend *cancel* to stop.`);
+      return send(`Welcome to *${BRAND_NAME}*, powered by ${PARENT_BRAND}! 👋\n\nBefore we start, please send your email address (needed for your payment receipt). I will only ask this once.\n\nSend *cancel* to stop.`);
     }
     keep({ step: 'network' });
     return send(networkMenu());
@@ -1158,7 +1186,7 @@ async function handleCommand(chatId, text, send, isOwner = false) {
   if (cmd === 'paid') return checkPaymentCommand(chatId, send);
   if (cmd === 'link' || cmd === 'pay') return freshLinkCommand(chatId, send);
   if (cmd === 'orders') return ordersCommand(chatId, send);
-  if (!st) return;
+  if (!st) return noteUnknown(chatId, send);
 
   if (st.step === 'email_first') {
     const email = text.trim().toLowerCase();
@@ -1183,7 +1211,7 @@ async function handleCommand(chatId, text, send, isOwner = false) {
       got = await getPlans(net.key);
     } catch (e) {
       console.log('[plans error]', e.message);
-      return send(`Could not load the plans (${e.message}).\nReply with a network number to try again, or *cancel*.`);
+      return send(`Could not load the plans (${e.message}).\nReply with a network number to try again, or *cancel*.${supportTail()}`);
     }
     if (got.status === 'warming') {
       return send(`I'm still getting the ${net.name} plans ready after start-up. Send the network number again in about a minute.`);
@@ -1250,16 +1278,16 @@ async function handleCommand(chatId, text, send, isOwner = false) {
       if (CHECK_BALANCE) {
         const bal = await getWalletBalance().catch(() => null);
         if (bal !== null && bal < st.plan.price) {
-          await alertOwner(`Order refused: the h2sub wallet (${naira(bal)}) cannot cover ${stripPrice(st.plan.label)} (site price ${naira(st.plan.price)}). Fund it.`, chatId);
-          return send('Sorry, this service is temporarily unavailable. Please try again a little later.');
+          await alertOwner(`Order refused: the VirtualMoo wallet (${naira(bal)}) cannot cover ${stripPrice(st.plan.label)} (site price ${naira(st.plan.price)}). Fund it.${contactPhone ? `\nBuyer: ${contactPhone}` : ''}`, chatId);
+          return send(`Sorry, this service is temporarily unavailable. Please try again a little later.${supportTail()}`);
         }
       }
       await send('Creating your payment link... ⏳');
-      const { order, url } = await createCheckout(chatId, { net: st.net, plan: st.plan, phone: st.phone, email: st.email });
+      const { order, url } = await createCheckout(chatId, { net: st.net, plan: st.plan, phone: st.phone, email: st.email, buyerPhone: contactPhone });
       return send(paymentMessage(order, url));
     } catch (e) {
       payLog(`checkout failed: ${e.message}`);
-      return send(`Sorry, I could not create the payment link (${e.message}). Please send *buy* to try again.`);
+      return send(`Sorry, I could not create the payment link (${e.message}). Please send *buy* to try again.${supportTail()}`);
     }
   }
 }
@@ -1368,6 +1396,12 @@ async function processUpsert(sockRef, { messages, type }) {
     console.log(`[bot] message from ${ids.join(' / ')}: "${text.slice(0, 40)}"`);
 
     const send = (t) => humanSend(sockRef, jid, t);
+    const realJid = ids.find((id) => id.endsWith('@s.whatsapp.net'));
+    let contactPhone = null;
+    if (realJid) {
+      const d = realJid.split('@')[0].replace(/\D/g, '');
+      contactPhone = d.length === 13 && d.startsWith('234') ? '0' + d.slice(3) : d || null;
+    }
 
     if (!PUBLIC_MODE && !isOwner) {
       console.log(`[bot] ignored: PUBLIC_MODE is off and this is not an owner. IDs seen: ${ids.join(', ')} | ${OWNER_IDS.size} owner ID(s) configured.`);
@@ -1378,10 +1412,10 @@ async function processUpsert(sockRef, { messages, type }) {
     Promise.resolve().then(() => sockRef.readMessages([msg.key])).catch(() => {});
 
     try {
-      await handleCommand(jid, text, send, isOwner);
+      await handleCommand(jid, text, send, isOwner, contactPhone);
     } catch (e) {
       console.log('[command error]', e.message);
-      await send('Something went wrong.').catch(() => {});
+      await send(`Something went wrong.${helpTail()}`).catch(() => {});
     }
   }
 }
