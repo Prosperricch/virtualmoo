@@ -714,9 +714,10 @@ const CHECK_BALANCE = (process.env.CHECK_BALANCE ?? (PAYSTACK_SECRET.startsWith(
 
 let ordersColl = null;
 let customersColl = null;
+let contactsColl = null;
 let notifyFn = async () => {};
 let alertFn = async () => {};
-const setPayStores = ({ orders, customers }) => { ordersColl = orders; customersColl = customers; };
+const setPayStores = ({ orders, customers, contacts }) => { ordersColl = orders; customersColl = customers; contactsColl = contacts || null; };
 const setNotifier = (notify, alert) => { notifyFn = notify; alertFn = alert || (async () => {}); };
 
 const payLog = (m) => console.log(`[${new Date().toLocaleTimeString('en-GB')}] [pay] ${m}`);
@@ -807,6 +808,15 @@ async function getCustomerEmail(chatId) {
   if (DEFAULT_EMAIL) return DEFAULT_EMAIL;
   const c = await customersColl.findOne({ _id: chatId });
   return c?.email || null;
+}
+// Everyone who messages the bot is remembered here, so a broadcast can reach them later.
+function recordContact(chatId, phone) {
+  if (!contactsColl) return;
+  const set = { lastSeen: new Date() };
+  if (phone) set.phone = phone;
+  contactsColl
+    .updateOne({ _id: chatId }, { $set: set, $setOnInsert: { firstSeen: new Date() } }, { upsert: true })
+    .catch((e) => console.log('[contacts] could not save:', e.message));
 }
 const saveCustomerEmail = (chatId, email) =>
   customersColl.replaceOne({ _id: chatId }, { _id: chatId, email, updatedAt: new Date() }, { upsert: true });
@@ -1108,7 +1118,7 @@ const planMenu = (net, plans) =>
   plans.map((p, i) => `${i + 1}. ${customerLabel(p)}`).join('\n') +
   (AVAILABLE
     ? '\n\nSend *cancel* to stop.'
-    : '\n\n🛠️ Prices only: buying is not available right now.\nSend *menu* to check another network, or *cancel* to stop.');
+    : '\n\n🛠️ Prices only: buying is not available right now.\nSend *buy* to check another network, or *cancel* to stop.');
 
 function pickNumber(text, max) {
   const n = Number(text.trim());
@@ -1138,7 +1148,7 @@ function confirmText(st) {
 
 const GREETING_WORDS = new Set(['hi', 'hello', 'hey', 'hy', 'hola', 'sup', 'yo', 'start', 'data', 'bundle', 'bundles', 'plans', 'price', 'prices', 'order', 'howfar', 'gm', 'hlo', 'helo']);
 const isGreeting = (c) => GREETING_WORDS.has(c) || /^(h+i+|he+y+|he+l+o+|yo+|su+p+)$/.test(c);
-const KNOWN_COMMANDS = new Set(['buy', 'menu', 'cancel', 'paid', 'link', 'pay', 'orders', 'help']);
+const KNOWN_COMMANDS = new Set(['buy', 'menu', 'cancel', 'paid', 'link', 'pay', 'orders', 'help', 'broadcast', 'send', 'stop']);
 const UNKNOWN_LIMIT = 3;
 const UNKNOWN_RESET_MS = 60 * 60 * 1000;
 const unknownMsgs = new Map();
@@ -1157,6 +1167,55 @@ function noteUnknown(chatId, send) {
   }
 }
 
+// ---------- Owner broadcast ----------
+const BROADCAST_GAP_MIN_MS = Number(process.env.BROADCAST_GAP_MIN_MS || 4000);
+const BROADCAST_GAP_MAX_MS = Number(process.env.BROADCAST_GAP_MAX_MS || 8000);
+const BROADCAST_PREVIEW_MS = 10 * 60 * 1000;
+const pendingBroadcasts = new Map();
+let broadcastJob = null;
+
+async function broadcastRecipients() {
+  const ids = new Set();
+  const add = (rows) => rows.forEach((r) => ids.add(String(r._id)));
+  add(await contactsColl.find({}, { projection: { _id: 1 } }).toArray());
+  add(await customersColl.find({}, { projection: { _id: 1 } }).toArray());
+  return [...ids].filter((id) => id.includes('@') && !id.endsWith('@g.us') && !OWNER_IDS.has(id));
+}
+
+async function broadcastCommand(chatId, text, send) {
+  if (broadcastJob) return send('A broadcast is already running. Send *stop* to stop it.');
+  const message = text.replace(/^\s*\S+\s*/, '').trim();
+  if (!message) return send('Send it like this:\n*broadcast* your message here');
+  const ids = await broadcastRecipients();
+  if (!ids.length) return send('There is nobody to send to yet.');
+  pendingBroadcasts.set(chatId, { message, expires: Date.now() + BROADCAST_PREVIEW_MS });
+  return send(`📣 Preview (goes to ${ids.length} people):\n\n${message}\n\nReply *send* to send it, or *cancel* to discard.`);
+}
+
+async function startBroadcast(chatId, send) {
+  const pending = pendingBroadcasts.get(chatId);
+  pendingBroadcasts.delete(chatId);
+  if (!pending || pending.expires < Date.now()) return send('That broadcast expired. Please send it again.');
+  if (broadcastJob) return send('A broadcast is already running. Send *stop* to stop it.');
+  const ids = await broadcastRecipients();
+  const job = { stop: false };
+  broadcastJob = job;
+  await send(`📣 Sending to ${ids.length} people, one at a time. Send *stop* to stop it. I will tell you when it is done.`);
+  // runs in the background so the bot keeps answering customers meanwhile
+  (async () => {
+    let ok = 0;
+    let failed = 0;
+    for (const id of ids) {
+      if (job.stop) break;
+      try { await notifyFn(id, pending.message); ok++; } catch (e) { failed++; console.log(`[broadcast] failed for ${id}: ${e.message}`); }
+      await sleep(BROADCAST_GAP_MIN_MS + Math.random() * Math.max(0, BROADCAST_GAP_MAX_MS - BROADCAST_GAP_MIN_MS));
+    }
+    broadcastJob = null;
+    const left = ids.length - ok - failed;
+    await send(`📣 Broadcast ${job.stop ? 'stopped' : 'finished'}: ${ok} sent, ${failed} failed${left > 0 ? `, ${left} not sent` : ''}.`).catch(() => {});
+  })().catch((e) => { broadcastJob = null; console.log('[broadcast] error:', e.message); });
+}
+
 async function handleCommand(chatId, text, send, isOwner = false, contactPhone = null) {
   const cmd = text.split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9]/g, '');
   let st = sessions.get(chatId);
@@ -1166,7 +1225,14 @@ async function handleCommand(chatId, text, send, isOwner = false, contactPhone =
 
   if (cmd === 'cancel') {
     sessions.delete(chatId);
+    if (isOwner && pendingBroadcasts.delete(chatId)) return send('Broadcast cancelled.');
     return send('Cancelled. Send *buy* to start again.');
+  }
+  if (isOwner && cmd === 'broadcast') return broadcastCommand(chatId, text, send);
+  if (isOwner && cmd === 'send' && pendingBroadcasts.has(chatId)) return startBroadcast(chatId, send);
+  if (isOwner && cmd === 'stop' && broadcastJob) {
+    broadcastJob.stop = true;
+    return send('Stopping the broadcast...');
   }
   if (cmd === 'help' && !st) return send(`To buy data, send *buy*.${supportTail()}`);
   if (cmd === 'buy' || cmd === 'menu' || (!st && isGreeting(cmd))) {
@@ -1223,7 +1289,7 @@ async function handleCommand(chatId, text, send, isOwner = false, contactPhone =
   }
 
   if (st.step === 'plan') {
-    if (!AVAILABLE) return send(`${UNAVAILABLE_MSG}\n\nSend *menu* to check another network, or *cancel* to stop.`);
+    if (!AVAILABLE) return send(`${UNAVAILABLE_MSG}\n\nSend *buy* to check another network, or *cancel* to stop.`);
     const n = pickNumber(text, st.plans.length);
     if (!n) return send(`Please reply with a number from 1 to ${st.plans.length}, or *cancel*.`);
     const plan = st.plans[n - 1];
@@ -1409,6 +1475,7 @@ async function processUpsert(sockRef, { messages, type }) {
     }
     if (tooFast(jid, isOwner ? 20 : PUBLIC_MSG_LIMIT)) { console.log('[bot] too many messages in a minute, ignoring this one'); continue; }
 
+    recordContact(jid, contactPhone);
     Promise.resolve().then(() => sockRef.readMessages([msg.key])).catch(() => {});
 
     try {
@@ -1464,6 +1531,7 @@ setPlansPersistence((snapshot) =>
 
 const ordersCollection = mongo.db('whatsapp').collection('orders');
 const customersCollection = mongo.db('whatsapp').collection('customers');
+const contactsCollection = mongo.db('whatsapp').collection('contacts');
 try {
   await ordersCollection.createIndex({ status: 1, createdAt: 1 });
   await ordersCollection.createIndex({ references: 1 });
@@ -1471,7 +1539,7 @@ try {
 } catch (e) {
   console.log('Could not create the order indexes:', e.message);
 }
-setPayStores({ orders: ordersCollection, customers: customersCollection });
+setPayStores({ orders: ordersCollection, customers: customersCollection, contacts: contactsCollection });
 
 let sock;
 let recovered = false;
