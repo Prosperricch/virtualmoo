@@ -13,4 +13,4 @@ COPY package*.json ./
 RUN npm install --omit=dev
 COPY . .
 
-CMD ["node", "index.js"]
+CMD ["node", "index.js", "--reset-session"]
